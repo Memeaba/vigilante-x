@@ -27,6 +27,7 @@ CUENTAS = [
     if h.strip()
 ]
 LOOP_SECONDS = max(0, int(os.getenv("LOOP_SECONDS", "0") or "0"))
+TEST_MODE = os.getenv("TEST_MODE", "false").strip().lower() == "true"
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GMAIL_USER = os.getenv("GMAIL_USER", "").strip()
@@ -56,7 +57,7 @@ def load_state():
                 return data
         except Exception:
             pass
-    return {"vistos": [], "inicializado": False}
+    return {"vistos": [], "inicializado": False, "latido_diario": ""}
 
 
 def save_state(state):
@@ -108,13 +109,14 @@ def send_telegram_file(file_path, caption):
         return False
 
 
-def send_egarante_email(handle, sid, tweet_url, fecha_madrid, text, resolved_urls):
+def send_egarante_email(handle, sid, tweet_url, fecha_madrid, text, resolved_urls, is_test=False):
     if not GMAIL_USER or not GMAIL_PASS or not CERT_DEST:
         return False
     msg = EmailMessage()
     msg["From"] = GMAIL_USER
     msg["To"] = CERT_DEST
-    msg["Subject"] = f"Solicitud urgente de certificación de publicación [{sid}]"
+    prefix = "[ENSAYO] " if is_test else ""
+    msg["Subject"] = f"{prefix}Solicitud urgente de certificación de publicación [{sid}]"
     links_block = "\n".join(f"- {u}" for u in resolved_urls) or "- Sin enlaces externos"
     msg.set_content(
         f"Fecha de detección (Madrid): {fecha_madrid}\n"
@@ -352,7 +354,7 @@ def harvest_videos(post, resolved_urls, dest_dir):
     return downloaded
 
 
-def process_new_post(post):
+def process_new_post(post, is_test=False):
     sid = post["status_id"]
     handle = post["handle"]
     tweet_url = post["url"]
@@ -370,11 +372,18 @@ def process_new_post(post):
         if r not in resolved_urls:
             resolved_urls.append(r)
 
-    cert_ok = send_egarante_email(handle, sid, tweet_url, dt_madrid, text, resolved_urls)
+    cert_ok = send_egarante_email(
+        handle, sid, tweet_url, dt_madrid, text, resolved_urls, is_test=is_test
+    )
 
     links_txt = "\n".join(resolved_urls) if resolved_urls else "Ninguno"
+    header_title = (
+        "ENSAYO DE VERIFICACIÓN · SIMULACRO COMPLETO"
+        if is_test
+        else "ALERTA URGENTE · NUEVA PUBLICACIÓN DETECTADA"
+    )
     alert_msg = (
-        f"ALERTA URGENTE · NUEVA PUBLICACIÓN DETECTADA\n"
+        f"{header_title}\n"
         f"Cuenta: @{handle}\n"
         f"Hora (Madrid): {dt_madrid}\n"
         f"Certificación eGarante: {'ENVIADA AL INSTANTE' if cert_ok else 'Pendiente (revisar SMTP)'}\n\n"
@@ -393,9 +402,9 @@ def process_new_post(post):
             for vpath in videos:
                 digest = hashlib.sha256(vpath.read_bytes()).hexdigest()
                 cap = (
-                    f"VÍDEO DESCARGADO DE @{handle} (tuit {sid})\n"
+                    f"{'[ENSAYO] ' if is_test else ''}VÍDEO DESCARGADO DE @{handle} (tuit {sid})\n"
                     f"SHA-256: {digest}\n"
-                    f"Guárdalo y genera ahora su huella protectora en: https://stopncii.org/"
+                    f"Guárdalo y genera su huella protectora en: https://stopncii.org/"
                 )
                 send_telegram_file(vpath, cap)
         elif resolved_urls:
@@ -407,10 +416,22 @@ def process_new_post(post):
         shutil.rmtree(dest_dir, ignore_errors=True)
 
 
+def run_test_mode():
+    sample_posts = fetch_syndication("nasa")
+    video_post = next((p for p in sample_posts if p.get("media_videos")), None)
+    if not video_post and sample_posts:
+        video_post = sample_posts[0]
+    if not video_post:
+        send_telegram_text("Ensayo fallido: no se pudo obtener una publicación pública de muestra.")
+        return
+    process_new_post(video_post, is_test=True)
+
+
 def run_cycle(state):
     known = set(state.get("vistos") or [])
     first_boot = not state.get("inicializado", False)
     now_utc = datetime.now(timezone.utc)
+    today_madrid = datetime.now(MADRID_TZ).strftime("%Y-%m-%d")
 
     if first_boot and CUENTAS:
         send_telegram_text(
@@ -427,13 +448,18 @@ def run_cycle(state):
             known.add(sid)
             is_recent = (now_utc - post["dt_utc"]) <= timedelta(minutes=30)
             if not first_boot or is_recent:
-                process_new_post(post)
+                process_new_post(post, is_test=False)
 
     state["vistos"] = sorted(known)[-1200:]
     state["inicializado"] = True
+    state["latido_diario"] = today_madrid
 
 
 if __name__ == "__main__":
+    if TEST_MODE:
+        run_test_mode()
+        raise SystemExit(0)
+
     if not CUENTAS:
         print("Sin cuentas configuradas en TARGET_ACCOUNTS.", flush=True)
         raise SystemExit(0)
@@ -444,6 +470,9 @@ if __name__ == "__main__":
     while True:
         run_cycle(state)
         save_state(state)
+        if time.monotonic() + 35 >= deadline:
+            break
+        time.sleep(35)
         if time.monotonic() + 35 >= deadline:
             break
         time.sleep(35)
