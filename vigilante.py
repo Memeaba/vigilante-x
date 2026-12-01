@@ -44,8 +44,9 @@ HEADERS = {
 
 NITTER_MIRRORS = [
     "https://xcancel.com",
-    "https://nitter.net",
-    "https://nitter.privacydev.net",
+    "https://nitter.poast.org",
+    "https://nitter.privacyredirect.com",
+    "https://lightbrd.com",
 ]
 
 
@@ -57,7 +58,12 @@ def load_state():
                 return data
         except Exception:
             pass
-    return {"vistos": [], "inicializado": False, "latido_diario": ""}
+    return {
+        "vistos": [],
+        "inicializado": False,
+        "latido_diario": "",
+        "fallos_consecutivos": 0,
+    }
 
 
 def save_state(state):
@@ -111,7 +117,7 @@ def send_telegram_file(file_path, caption):
 
 def send_egarante_email(handle, sid, tweet_url, fecha_madrid, text, resolved_urls, is_test=False):
     if not GMAIL_USER or not GMAIL_PASS or not CERT_DEST:
-        return False
+        return False, "Faltan GMAIL_USER o GMAIL_APP_PASSWORD en Secrets"
     msg = EmailMessage()
     msg["From"] = GMAIL_USER
     msg["To"] = CERT_DEST
@@ -131,10 +137,10 @@ def send_egarante_email(handle, sid, tweet_url, fecha_madrid, text, resolved_url
             server.starttls(context=ssl.create_default_context())
             server.login(GMAIL_USER, GMAIL_PASS)
             server.send_message(msg)
-        return True
+        return True, "OK"
     except Exception as exc:
         print(f"[SMTP-ERR] {exc}", flush=True)
-        return False
+        return False, str(exc)
 
 
 def resolve_url(raw_url):
@@ -153,17 +159,28 @@ def resolve_url(raw_url):
         return raw_url
 
 
-def fetch_syndication(handle):
+def fetch_syndication(handle, diag=None):
     url = f"https://syndication.twitter.com/srv/timeline-profile/screen-name/{handle}"
+    syn_headers = {
+        **HEADERS,
+        "Referer": "https://platform.twitter.com/",
+        "Origin": "https://platform.twitter.com",
+    }
     try:
-        res = requests.get(url, headers=HEADERS, timeout=18)
-    except Exception:
+        res = requests.get(url, headers=syn_headers, timeout=18)
+    except Exception as exc:
+        if diag is not None:
+            diag.append(f"Syndication({handle}): error red ({exc.__class__.__name__})")
         return []
     if res.status_code != 200:
+        if diag is not None:
+            diag.append(f"Syndication({handle}): HTTP {res.status_code}")
         return []
     soup = BeautifulSoup(res.text, "html.parser")
     script = soup.find("script", id="__NEXT_DATA__")
     if not script or not script.string:
+        if diag is not None:
+            diag.append(f"Syndication({handle}): respuesta sin datos")
         return []
     data = json.loads(script.string)
     entries = (
@@ -219,10 +236,12 @@ def fetch_syndication(handle):
                 "media_videos": media_videos,
             }
         )
+    if diag is not None:
+        diag.append(f"Syndication({handle}): {len(posts)} publicaciones")
     return posts
 
 
-def fetch_nitter_rss(handle):
+def fetch_nitter_rss(handle, diag=None):
     for mirror in NITTER_MIRRORS:
         try:
             res = requests.get(f"{mirror}/{handle}/rss", headers=HEADERS, timeout=14)
@@ -258,10 +277,81 @@ def fetch_nitter_rss(handle):
                     }
                 )
             if posts:
+                if diag is not None:
+                    diag.append(f"RSS({mirror}): {len(posts)} publicaciones")
                 return posts
         except Exception:
             continue
+    if diag is not None:
+        diag.append(f"RSS({handle}): sin respuesta")
     return []
+
+
+def fetch_jina_fallback(handle, diag=None):
+    proxy_url = f"https://r.jina.ai/https://x.com/{handle}"
+    try:
+        res = requests.get(
+            proxy_url,
+            headers={"User-Agent": HEADERS["User-Agent"], "Accept": "text/plain"},
+            timeout=22,
+        )
+    except Exception as exc:
+        if diag is not None:
+            diag.append(f"Jina({handle}): error ({exc.__class__.__name__})")
+        return []
+    if res.status_code != 200 or not res.text:
+        if diag is not None:
+            diag.append(f"Jina({handle}): HTTP {res.status_code}")
+        return []
+
+    pattern = re.compile(
+        rf"https?://(?:x|twitter)\.com/{re.escape(handle)}/status/(\d+)",
+        re.IGNORECASE,
+    )
+    seen_ids = []
+    for match in pattern.finditer(res.text):
+        sid = match.group(1)
+        if sid not in seen_ids:
+            seen_ids.append(sid)
+
+    posts = []
+    lines = res.text.splitlines()
+    for sid in seen_ids[:15]:
+        ts_ms = (int(sid) >> 22) + 1288834974657
+        dt_utc = datetime.fromtimestamp(ts_ms / 1000, timezone.utc)
+        snippet = ""
+        for idx, line in enumerate(lines):
+            if sid in line:
+                window = " ".join(lines[max(0, idx - 2) : min(len(lines), idx + 4)])
+                snippet = re.sub(r"\s+", " ", window).strip()[:500]
+                break
+        urls = [
+            u
+            for u in re.findall(r"https?://[^\s\)\]>\"']+", snippet)
+            if f"/status/{sid}" not in u and "r.jina.ai" not in u
+        ]
+        posts.append(
+            {
+                "status_id": sid,
+                "handle": handle,
+                "url": f"https://x.com/{handle}/status/{sid}",
+                "dt_utc": dt_utc,
+                "texto": snippet or f"Publicación {sid} detectada en @{handle}",
+                "urls": urls,
+                "media_videos": [],
+            }
+        )
+    if diag is not None:
+        diag.append(f"Jina({handle}): {len(posts)} publicaciones")
+    return posts
+
+
+def fetch_account_posts(handle, diag=None):
+    return (
+        fetch_syndication(handle, diag)
+        or fetch_nitter_rss(handle, diag)
+        or fetch_jina_fallback(handle, diag)
+    )
 
 
 def download_binary_url(file_url, dest_dir, prefix="video"):
@@ -372,7 +462,7 @@ def process_new_post(post, is_test=False):
         if r not in resolved_urls:
             resolved_urls.append(r)
 
-    cert_ok = send_egarante_email(
+    cert_ok, cert_detail = send_egarante_email(
         handle, sid, tweet_url, dt_madrid, text, resolved_urls, is_test=is_test
     )
 
@@ -382,11 +472,16 @@ def process_new_post(post, is_test=False):
         if is_test
         else "ALERTA URGENTE · NUEVA PUBLICACIÓN DETECTADA"
     )
+    cert_line = (
+        "ENVIADA AL INSTANTE"
+        if cert_ok
+        else f"Error SMTP ({cert_detail})"
+    )
     alert_msg = (
         f"{header_title}\n"
         f"Cuenta: @{handle}\n"
         f"Hora (Madrid): {dt_madrid}\n"
-        f"Certificación eGarante: {'ENVIADA AL INSTANTE' if cert_ok else 'Pendiente (revisar SMTP)'}\n\n"
+        f"Certificación eGarante: {cert_line}\n\n"
         f"Enlace del tuit:\n{tweet_url}\n\n"
         f"Enlaces resueltos:\n{links_txt}\n\n"
         f"Texto:\n{text[:900]}\n\n"
@@ -417,13 +512,28 @@ def process_new_post(post, is_test=False):
 
 
 def run_test_mode():
-    sample_posts = fetch_syndication("nasa")
+    diag = []
+    sample_posts = fetch_account_posts("nasa", diag)
     video_post = next((p for p in sample_posts if p.get("media_videos")), None)
     if not video_post and sample_posts:
         video_post = sample_posts[0]
+
     if not video_post:
-        send_telegram_text("Ensayo fallido: no se pudo obtener una publicación pública de muestra.")
-        return
+        sample_mp4 = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4"
+        video_post = {
+            "status_id": str(int(time.time())),
+            "handle": "ensayo_verificacion",
+            "url": "https://x.com/NASA",
+            "dt_utc": datetime.now(timezone.utc),
+            "texto": "Simulacro técnico de certificación eGarante y descarga multimedia.",
+            "urls": [sample_mp4],
+            "media_videos": [sample_mp4],
+        }
+
+    send_telegram_text(
+        "Diagnóstico de capas de lectura en GitHub Actions:\n- "
+        + "\n- ".join(diag)
+    )
     process_new_post(video_post, is_test=True)
 
 
@@ -439,8 +549,12 @@ def run_cycle(state):
             + ", ".join(f"@{c}" for c in CUENTAS)
         )
 
+    any_posts = False
+    diag = []
     for handle in CUENTAS:
-        posts = fetch_syndication(handle) or fetch_nitter_rss(handle)
+        posts = fetch_account_posts(handle, diag)
+        if posts:
+            any_posts = True
         for post in sorted(posts, key=lambda x: x["status_id"]):
             sid = post["status_id"]
             if sid in known:
@@ -449,6 +563,17 @@ def run_cycle(state):
             is_recent = (now_utc - post["dt_utc"]) <= timedelta(minutes=30)
             if not first_boot or is_recent:
                 process_new_post(post, is_test=False)
+
+    if any_posts:
+        state["fallos_consecutivos"] = 0
+    else:
+        fails = int(state.get("fallos_consecutivos", 0)) + 1
+        state["fallos_consecutivos"] = fails
+        if fails == 3:
+            send_telegram_text(
+                "AVISO TÉCNICO: Las tres capas de lectura devolvieron vacío en 3 ciclos seguidos.\n- "
+                + "\n- ".join(diag[:12])
+            )
 
     state["vistos"] = sorted(known)[-1200:]
     state["inicializado"] = True
@@ -470,9 +595,6 @@ if __name__ == "__main__":
     while True:
         run_cycle(state)
         save_state(state)
-        if time.monotonic() + 35 >= deadline:
+        if time.monotonic() + 45 >= deadline:
             break
-        time.sleep(35)
-        if time.monotonic() + 35 >= deadline:
-            break
-        time.sleep(35)
+        time.sleep(45)
