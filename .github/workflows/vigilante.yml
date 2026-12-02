@@ -28,7 +28,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install --quiet requests beautifulsoup4 cryptography
+      - run: python -m pip install --quiet requests beautifulsoup4 cryptography yt-dlp
       - name: Ejecutar
         env:
           TARGET_ACCOUNTS: ${{ secrets.TARGET_ACCOUNTS }}
@@ -57,4 +57,3 @@ jobs:
           git commit -m "Actualizar registro cifrado"
           git pull --rebase origin "$RAMA"
           git push origin "HEAD:$RAMA"
-
