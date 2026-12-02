@@ -1,15 +1,16 @@
-import hashlib
+import base64
+import ssl
+import smtplib
+from email.message import EmailMessage
+from cryptography.fernet import Fernet
 import json
 import os
 import re
-import shutil
-import subprocess
-import tempfile
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
@@ -47,131 +48,6 @@ NITTER_MIRRORS = [
 ]
 
 
-def load_state():
-    if STATE_FILE.is_file():
-        try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-    return {
-        "vistos": [],
-        "inicializado": False,
-        "latido_diario": "",
-        "fallos_consecutivos": 0,
-    }
-
-
-def save_state(state):
-    STATE_FILE.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-
-
-def send_telegram_text(text):
-    if not TG_TOKEN or not TG_CHAT:
-        return
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-    try:
-        requests.post(
-            url,
-            json={
-                "chat_id": TG_CHAT,
-                "text": text[:4000],
-                "disable_web_page_preview": False,
-            },
-            timeout=20,
-        )
-    except Exception as exc:
-        print(f"[TG-TEXT-ERR] {exc}", flush=True)
-
-
-def send_telegram_file(file_path, caption):
-    if not TG_TOKEN or not TG_CHAT or not file_path.is_file():
-        return False
-    size_mb = file_path.stat().st_size / (1024 * 1024)
-    if size_mb > 49.5:
-        send_telegram_text(
-            f"{caption}\n\nEl archivo pesa {size_mb:.1f} MB y supera el límite directo de Telegram."
-        )
-        return False
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendDocument"
-    try:
-        with file_path.open("rb") as fh:
-            res = requests.post(
-                url,
-                data={"chat_id": TG_CHAT, "caption": caption[:1000]},
-                files={"document": (file_path.name, fh)},
-                timeout=90,
-            )
-        return res.ok
-    except Exception as exc:
-        print(f"[TG-FILE-ERR] {exc}", flush=True)
-        return False
-
-
-def send_egarante_email(handle, sid, tweet_url, fecha_madrid, text, resolved_urls, is_test=False):
-    if not BREVO_API_KEY or not GMAIL_USER or not CERT_DEST:
-        return False, "Falta BREVO_API_KEY o GMAIL_USER en Secrets"
-
-    prefix = "[ENSAYO] " if is_test else ""
-    links_block = "\n".join(f"- {u}" for u in resolved_urls) or "- Sin enlaces externos"
-    body_text = (
-        f"Fecha de detección (Madrid): {fecha_madrid}\n"
-        f"Cuenta observada: @{handle}\n"
-        f"Identificador de publicación: {sid}\n"
-        f"Enlace directo en X: {tweet_url}\n"
-        f"Enlaces de destino resueltos:\n{links_block}\n\n"
-        f"Texto publicado:\n{text}\n"
-    )
-
-    payload = {
-        "sender": {"name": "Centinela Vigilante", "email": GMAIL_USER},
-        "to": [{"email": CERT_DEST}],
-        "subject": f"{prefix}Solicitud urgente de certificación de publicación [{sid}]",
-        "textContent": body_text,
-    }
-    try:
-        res = requests.post(
-            "https://api.brevo.com/v3/smtp/email",
-            headers={
-                "accept": "application/json",
-                "api-key": BREVO_API_KEY,
-                "content-type": "application/json",
-            },
-            json=payload,
-            timeout=25,
-        )
-        if res.status_code in (200, 201, 202):
-            return True, "OK (Brevo API)"
-        return False, f"Brevo HTTP {res.status_code}: {res.text[:180]}"
-    except Exception as exc:
-        print(f"[BREVO-ERR] {exc}", flush=True)
-        return False, str(exc)
-
-
-def resolve_url(raw_url):
-    try:
-        res = requests.get(
-            raw_url,
-            headers=HEADERS,
-            allow_redirects=True,
-            timeout=15,
-        )
-        final_u = res.url or raw_url
-        if "t.co/" in final_u and res.text:
-            m = re.search(r'URL=([^"\'>\s]+)', res.text, re.IGNORECASE)
-            if not m:
-                m = re.search(r'location\.replace\(["\']([^"\']+)["\']\)', res.text)
-            if m:
-                final_u = m.group(1)
-        return final_u
-    except Exception:
-        return raw_url
-
-
 def fetch_syndication(handle, diag=None):
     url = f"https://syndication.twitter.com/srv/timeline-profile/screen-name/{handle}"
     syn_headers = {
@@ -195,7 +71,10 @@ def fetch_syndication(handle, diag=None):
         if diag is not None:
             diag.append(f"Syndication({handle}): respuesta sin datos")
         return []
-    data = json.loads(script.string)
+    try:
+        data = json.loads(script.string)
+    except ValueError:
+        return []
     entries = (
         data.get("props", {})
         .get("pageProps", {})
@@ -208,7 +87,7 @@ def fetch_syndication(handle, diag=None):
         sid = str(tweet.get("id_str") or "").strip()
         if not sid.isdigit():
             continue
-        author = ((tweet.get("user") or {}).get("screen_name") or handle).lower()
+        author = ((tweet.get("user") or {}).get("screen_name") or "").lower()
         if author != handle:
             continue
         text = tweet.get("full_text") or tweet.get("text") or ""
@@ -227,17 +106,6 @@ def fetch_syndication(handle, diag=None):
             if exp and exp not in urls:
                 urls.append(exp)
 
-        media_videos = []
-        ext_media = (tweet.get("extended_entities") or {}).get("media") or []
-        for m in ext_media:
-            variants = (m.get("video_info") or {}).get("variants") or []
-            mp4s = [
-                v for v in variants if v.get("content_type") == "video/mp4" and v.get("url")
-            ]
-            if mp4s:
-                mp4s.sort(key=lambda x: int(x.get("bitrate") or 0), reverse=True)
-                media_videos.append(mp4s[0]["url"])
-
         posts.append(
             {
                 "status_id": sid,
@@ -246,7 +114,6 @@ def fetch_syndication(handle, diag=None):
                 "dt_utc": dt_utc,
                 "texto": text,
                 "urls": urls,
-                "media_videos": media_videos,
             }
         )
     if diag is not None:
@@ -264,7 +131,7 @@ def fetch_nitter_rss(handle, diag=None):
             posts = []
             for item in root.findall("./channel/item"):
                 link = (item.findtext("link") or "").strip()
-                m = re.search(r"/status/(\d+)", link)
+                m = re.fullmatch(rf"/{re.escape(handle)}/status/([1-9][0-9]{{0,19}})/?", urlsplit(link).path, re.I)
                 if not m:
                     continue
                 sid = m.group(1)
@@ -286,7 +153,6 @@ def fetch_nitter_rss(handle, diag=None):
                         "dt_utc": dt_utc,
                         "texto": text,
                         "urls": urls,
-                        "media_videos": [],
                     }
                 )
             if posts:
@@ -351,7 +217,6 @@ def fetch_jina_fallback(handle, diag=None):
                 "dt_utc": dt_utc,
                 "texto": snippet or f"Publicación {sid} detectada en @{handle}",
                 "urls": urls,
-                "media_videos": [],
             }
         )
     if diag is not None:
@@ -367,247 +232,223 @@ def fetch_account_posts(handle, diag=None):
     )
 
 
-def download_binary_url(file_url, dest_dir, prefix="video"):
+def load_state():
+    if not STATE_FILE.exists():
+        return {}
+    stored = json.loads(STATE_FILE.read_text(encoding="utf-8-sig"))
+    if "cifrado" in stored:
+        return json.loads(cipher().decrypt(stored["cifrado"].encode()))
+    # Primera ejecución sobre el formato anterior.
+    return {k: stored[k] for k in ("vistos", "inicializado", "latido_diario", "fallos_consecutivos") if k in stored}
+
+
+def cipher():
+    return Fernet(os.environ["VIGILANTE_STATE_KEY"].encode("ascii"))
+
+
+def save_state(state):
+    data = json.dumps(state, ensure_ascii=False).encode()
+    envelope = {"version": 2, "cifrado": cipher().encrypt(data).decode()}
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(envelope) + "\n", encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def telegram(method, payload, files=None):
+    if not TG_TOKEN or not TG_CHAT:
+        raise RuntimeError("Falta configurar Telegram")
     try:
-        with requests.get(file_url, headers=HEADERS, stream=True, timeout=45) as res:
-            if res.status_code >= 400:
-                return None
-            ctype = (res.headers.get("Content-Type") or "").lower()
-            if "text/html" in ctype:
-                return None
-            ext = ".mp4"
-            for candidate in (".mp4", ".mov", ".webm", ".mkv", ".m4v"):
-                if candidate in file_url.lower():
-                    ext = candidate
-                    break
-            out_path = dest_dir / f"{prefix}_{int(time.time())}{ext}"
-            total = 0
-            with out_path.open("wb") as fh:
-                for chunk in res.iter_content(chunk_size=65536):
-                    if chunk:
-                        fh.write(chunk)
-                        total += len(chunk)
-                        if total > 200 * 1024 * 1024:
-                            break
-            if total > 10000:
-                return out_path
-            out_path.unlink(missing_ok=True)
-    except Exception:
+        res = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", data=payload, files=files, timeout=20)
+        if res.ok and res.json().get("ok"):
+            return res.json()["result"]
+    except (requests.RequestException, ValueError):
         pass
-    return None
+    raise RuntimeError("Telegram no confirmó la operación")
 
 
-def harvest_videos(post, resolved_urls, dest_dir):
-    downloaded = []
-    for idx, vurl in enumerate(post.get("media_videos") or [], 1):
-        p = download_binary_url(vurl, dest_dir, prefix=f"x_media_{idx}")
-        if p:
-            downloaded.append(p)
+def avisar(texto):
+    telegram("sendMessage", {"chat_id": TG_CHAT, "text": texto[:4000], "disable_web_page_preview": "true"})
 
-    targets = [post["url"]] + resolved_urls
-    for idx, target in enumerate(targets, 1):
-        out_tpl = str(dest_dir / f"captura_{idx}_%(id)s.%(ext)s")
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--max-filesize",
-            "200M",
-            "-f",
-            "best[ext=mp4]/best",
-            "-o",
-            out_tpl,
-            target,
-        ]
+
+def send_egarante_email(url, sid, is_test=False):
+    sender = GMAIL_USER
+    if not sender:
+        return "fallido: falta GMAIL_USER"
+    recipient = sender if is_test else CERT_DEST
+    subject = ("Ensayo privado de correo" if is_test else "Solicitud de certificación") + f" [{sid}]"
+    body = "Ensayo técnico con datos ficticios." if is_test else url
+    if BREVO_API_KEY:
         try:
-            subprocess.run(cmd, timeout=75, check=False, capture_output=True)
-        except Exception:
-            pass
-
-    for f in sorted(dest_dir.iterdir()):
-        if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".webm", ".mkv", ".m4v"):
-            if f not in downloaded:
-                downloaded.append(f)
-
-    if not downloaded:
-        for idx, target in enumerate(resolved_urls, 1):
-            p = download_binary_url(target, dest_dir, prefix=f"directo_{idx}")
-            if p:
-                downloaded.append(p)
-                continue
-            try:
-                res = requests.get(target, headers=HEADERS, timeout=18)
-                if res.status_code == 200 and "text/html" in (res.headers.get("Content-Type") or ""):
-                    soup = BeautifulSoup(res.text, "html.parser")
-                    candidates = []
-                    for meta in soup.find_all("meta", attrs={"property": re.compile(r"og:video", re.I)}):
-                        if meta.get("content"):
-                            candidates.append(urljoin(target, meta["content"]))
-                    for tag in soup.find_all(["video", "source"]):
-                        src = tag.get("src")
-                        if src:
-                            candidates.append(urljoin(target, src))
-                    for c_url in candidates:
-                        p2 = download_binary_url(c_url, dest_dir, prefix=f"html_vid_{idx}")
-                        if p2:
-                            downloaded.append(p2)
-                            break
-            except Exception:
-                pass
-
-    return downloaded
-
-
-def process_new_post(post, is_test=False):
-    sid = post["status_id"]
-    handle = post["handle"]
-    tweet_url = post["url"]
-    dt_madrid = post["dt_utc"].astimezone(MADRID_TZ).strftime("%d/%m/%Y %H:%M:%S")
-    text = post["texto"]
-
-    raw_urls = list(post.get("urls") or [])
-    for m in re.findall(r"https?://[^\s<>\"']+", text):
-        if m not in raw_urls:
-            raw_urls.append(m)
-
-    resolved_urls = []
-    for u in raw_urls:
-        r = resolve_url(u)
-        if r not in resolved_urls:
-            resolved_urls.append(r)
-
-    cert_ok, cert_detail = send_egarante_email(
-        handle, sid, tweet_url, dt_madrid, text, resolved_urls, is_test=is_test
-    )
-
-    links_txt = "\n".join(resolved_urls) if resolved_urls else "Ninguno"
-    header_title = (
-        "ENSAYO DE VERIFICACIÓN · SIMULACRO COMPLETO"
-        if is_test
-        else "ALERTA URGENTE · NUEVA PUBLICACIÓN DETECTADA"
-    )
-    cert_line = (
-        "ENVIADA AL INSTANTE"
-        if cert_ok
-        else f"Error correo ({cert_detail})"
-    )
-    alert_msg = (
-        f"{header_title}\n"
-        f"Cuenta: @{handle}\n"
-        f"Hora (Madrid): {dt_madrid}\n"
-        f"Certificación eGarante: {cert_line}\n\n"
-        f"Enlace del tuit:\n{tweet_url}\n\n"
-        f"Enlaces resueltos:\n{links_txt}\n\n"
-        f"Texto:\n{text[:900]}\n\n"
-        f"Retirada prioritaria en X (Contenido íntimo no consentido):\n"
-        f"https://help.x.com/en/forms/safety-and-sensitive-content/private-information"
-    )
-    send_telegram_text(alert_msg)
-
-    dest_dir = Path(tempfile.mkdtemp(prefix=f"ev_{sid}_"))
+            res = requests.post("https://api.brevo.com/v3/smtp/email", timeout=20,
+                                headers={"api-key": BREVO_API_KEY},
+                                json={"sender": {"email": sender}, "to": [{"email": recipient}],
+                                      "subject": subject, "textContent": body})
+        except requests.RequestException:
+            return "incierto: Brevo no confirmó la entrega"
+        if res.ok:
+            return "aceptado por Brevo"
+        if res.status_code >= 500:
+            return "incierto: error temporal de Brevo"
+    password = os.getenv("GMAIL_APP_PASSWORD")
+    if not password:
+        return "fallido: SMTP sin configurar"
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = sender, recipient, subject
+    msg.set_content(body)
     try:
-        videos = harvest_videos(post, resolved_urls, dest_dir)
-        if videos:
-            for vpath in videos:
-                digest = hashlib.sha256(vpath.read_bytes()).hexdigest()
-                cap = (
-                    f"{'[ENSAYO] ' if is_test else ''}VÍDEO DESCARGADO DE @{handle} (tuit {sid})\n"
-                    f"SHA-256: {digest}\n"
-                    f"Guárdalo y genera su huella protectora en: https://stopncii.org/"
-                )
-                send_telegram_file(vpath, cap)
-        elif resolved_urls:
-            send_telegram_text(
-                f"Aviso sobre tuit {sid} de @{handle}: se detectaron enlaces externos "
-                f"({', '.join(resolved_urls)}), pero no se extrajo archivo de vídeo directo."
-            )
-    finally:
-        shutil.rmtree(dest_dir, ignore_errors=True)
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=20) as mail:
+            mail.login(sender, password)
+            mail.send_message(msg)
+    except (OSError, smtplib.SMTPException):
+        return "incierto: SMTP no confirmó la entrega"
+    return "aceptado por SMTP"
 
 
-def run_test_mode():
-    diag = []
-    sample_posts = fetch_account_posts("nasa", diag)
-    video_post = next((p for p in sample_posts if p.get("media_videos")), None)
-    if not video_post and sample_posts:
-        video_post = sample_posts[0]
+def canales(urls):
+    proveedores = {"mega.nz": "MEGA", "mega.co.nz": "MEGA", "gofile.io": "Gofile",
+                   "mediafire.com": "MediaFire", "pixeldrain.com": "Pixeldrain", "catbox.moe": "Catbox",
+                   "streamable.com": "Streamable", "cyberdrop.me": "Cyberdrop", "bunkr.cr": "Bunkr"}
+    hallados = set()
+    for url in urls:
+        try:
+            host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        except ValueError:
+            continue
+        for dominio, nombre in proveedores.items():
+            if host == dominio or host.endswith("." + dominio):
+                hallados.add(nombre)
+    contactos = {"Pixeldrain": "abuse@pixeldrain.com (https://pixeldrain.com/abuse)",
+                 "Catbox": "admin@catbox.moe (contacto general, https://catbox.moe/contact.php)",
+                 "Gofile": "https://gofile.io/contact (Report abuse)"}
+    lineas = [nombre + (": " + contactos[nombre] if nombre in contactos else "") for nombre in sorted(hallados)]
+    if "MediaFire" in hallados:
+        lineas.append("Contacto MediaFire: https://www.mediafire.com/help/submit_a_ticket.php?type=abuse")
+    return lineas
 
-    if not video_post:
-        sample_mp4 = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4"
-        video_post = {
-            "status_id": str(int(time.time())),
-            "handle": "ensayo_verificacion",
-            "url": "https://x.com/NASA",
-            "dt_utc": datetime.now(timezone.utc),
-            "texto": "Simulacro técnico de certificación eGarante y descarga multimedia.",
-            "urls": [sample_mp4],
-            "media_videos": [sample_mp4],
-        }
 
-    send_telegram_text(
-        "Diagnóstico de capas de lectura en GitHub Actions:\n- "
-        + "\n- ".join(diag)
-    )
-    process_new_post(video_post, is_test=True)
+def cuentas_activas(state):
+    return sorted((set(CUENTAS) | set(state.get("altas", []))) - set(state.get("bajas", [])))
+
+
+def aplicar_orden(state, orden, cuenta):
+    if not re.fullmatch(r"[a-z0-9_]{1,15}", cuenta):
+        return "Introduce un usuario de X válido."
+    altas, bajas = set(state.get("altas", [])), set(state.get("bajas", []))
+    if orden == "/vigilar":
+        if len(cuentas_activas(state)) >= 40 and cuenta not in cuentas_activas(state):
+            return "Se ha alcanzado el límite por ejecución."
+        altas.add(cuenta)
+        bajas.discard(cuenta)
+    else:
+        altas.discard(cuenta)
+        bajas.add(cuenta)
+    state["altas"], state["bajas"] = sorted(altas), sorted(bajas)
+    return f"@{cuenta}: " + ("activada" if orden == "/vigilar" else "retirada")
+
+
+def probar():
+    muestra = fetch_account_posts("nasa")
+    resultado = send_egarante_email("", "PRUEBA", True)
+    # GIF 1×1 generado exclusivamente para el ensayo.
+    gif = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+    telegram("sendDocument", {"chat_id": TG_CHAT, "caption": f"Ensayo. Lectura pública: {len(muestra)} resultados. Correo propio: {resultado}."},
+             {"document": ("ensayo.gif", gif, "image/gif")})
+
+
+def ordenes(state):
+    updates = telegram("getUpdates", {"offset": state.get("last_update_id", -1) + 1,
+                                      "allowed_updates": '["message"]', "timeout": 0, "limit": 50})
+    for update in updates:
+        msg = update.get("message", {})
+        chat = msg.get("chat", {})
+        if (chat.get("type") == "private" and str(chat.get("id")) == TG_CHAT
+                and str(msg.get("from", {}).get("id")) == TG_CHAT):
+            parts = (msg.get("text") or "").strip().split()
+            orden = parts[0].lower() if parts else ""
+            if orden in ("/vigilar", "/quitar") and len(parts) == 2:
+                avisar(aplicar_orden(state, orden, parts[1].lower().lstrip("@")))
+            elif orden == "/estado":
+                cuentas = ", ".join("@" + h for h in cuentas_activas(state)) or "ninguna"
+                vistos = state.get("vistos", [])
+                avisar(f"Último ciclo UTC: {state.get('ultimo_ciclo', 'sin registrar')}\nCuentas: {cuentas}\n"
+                       f"Publicaciones vistas: {len(vistos)}. Últimas referencias: {', '.join(vistos[-5:]) or 'ninguna'}")
+            elif orden == "/probar":
+                probar()
+        state["last_update_id"] = update["update_id"]
+        save_state(state)
 
 
 def run_cycle(state):
-    known = set(state.get("vistos") or [])
-    first_boot = not state.get("inicializado", False)
-    now_utc = datetime.now(timezone.utc)
-    today_madrid = datetime.now(MADRID_TZ).strftime("%Y-%m-%d")
-
-    if first_boot and CUENTAS:
-        send_telegram_text(
-            "Vigilante 24/7 activo en GitHub Actions sobre: "
-            + ", ".join(f"@{c}" for c in CUENTAS)
-        )
-
-    any_posts = False
-    diag = []
-    for handle in CUENTAS:
-        posts = fetch_account_posts(handle, diag)
-        if posts:
-            any_posts = True
-        for post in sorted(posts, key=lambda x: x["status_id"]):
+    now = datetime.now(timezone.utc)
+    known = set(state.get("vistos", []))
+    historial = state.setdefault("referencias", {})
+    inicializadas = set(state.get("cuentas_inicializadas", CUENTAS if state.get("inicializado") else []))
+    activos = cuentas_activas(state)
+    leidas = 0
+    for handle in activos:
+        posts = fetch_account_posts(handle)
+        if not posts:
+            continue
+        leidas += 1
+        for post in sorted(posts, key=lambda x: int(x["status_id"])):
             sid = post["status_id"]
             if sid in known:
                 continue
+            edad = now - post["dt_utc"]
+            if handle in inicializadas or timedelta(0) <= edad <= timedelta(minutes=30):
+                url = f"https://x.com/{handle}/status/{sid}"
+                existente = historial.get(sid, {})
+                receipt = existente.get("correo")
+                if not receipt:
+                    historial[sid] = {"url": url, "detectado_utc": now.isoformat(), "correo": "incierto: envío iniciado"}
+                    save_state(state)
+                    receipt = send_egarante_email(url, sid)
+                info = canales(post.get("urls", []))
+                historial[sid] = {"url": url, "detectado_utc": now.isoformat(), "correo": receipt}
+                save_state(state)
+                avisar("\n".join([f"Publicación en @{handle}", url, "Certificación: " + receipt, *info,
+                                  "Formulario de X: https://help.x.com/en/forms/safety-and-sensitive-content/private-information",
+                                  "Borrador para revisar: Solicito que revisen el contenido señalado en esta URL y que lo retiren si vulnera mi intimidad."]))
             known.add(sid)
-            is_recent = (now_utc - post["dt_utc"]) <= timedelta(minutes=30)
-            if not first_boot or is_recent:
-                process_new_post(post, is_test=False)
-
-    if any_posts:
-        state["fallos_consecutivos"] = 0
-    else:
-        fails = int(state.get("fallos_consecutivos", 0)) + 1
-        state["fallos_consecutivos"] = fails
-        if fails == 3:
-            send_telegram_text(
-                "AVISO TÉCNICO: Las tres capas de lectura devolvieron vacío en 3 ciclos seguidos.\n- "
-                + "\n- ".join(diag[:12])
-            )
-
-    state["vistos"] = sorted(known)[-1200:]
-    state["inicializado"] = True
-    state["latido_diario"] = today_madrid
+            if sid in historial:
+                state["vistos"] = sorted(known, key=int)[-2500:]
+                save_state(state)
+        inicializadas.add(handle)
+    state["activas"] = activos
+    state["cuentas_inicializadas"] = sorted(inicializadas & set(activos))
+    state["vistos"] = sorted(known, key=int)[-2500:]
+    state["referencias"] = dict(list(historial.items())[-1500:])
+    state["ultimo_ciclo"] = now.isoformat()
+    state["latido_diario"] = now.astimezone(MADRID_TZ).date().isoformat()
+    state["inicializado"] = bool(inicializadas)
+    state["fallos_consecutivos"] = 0 if leidas or not activos else state.get("fallos_consecutivos", 0) + 1
+    if state["fallos_consecutivos"] == 3:
+        avisar("Las fuentes públicas no devolvieron publicaciones en tres ciclos seguidos.")
+    save_state(state)
 
 
-if __name__ == "__main__":
-    if TEST_MODE:
-        run_test_mode()
-        raise SystemExit(0)
-
-    if not CUENTAS:
-        print("Sin cuentas configuradas en TARGET_ACCOUNTS.", flush=True)
-        raise SystemExit(0)
-
+def main():
+    cipher()
     state = load_state()
-    deadline = time.monotonic() + LOOP_SECONDS
-
+    if TEST_MODE:
+        probar()
+        return
+    ordenes(state)
+    sellado = os.getenv("PANEL_ORDEN", "")
+    comando = json.loads(cipher().decrypt(sellado.encode(), ttl=86400)) if sellado else {}
+    orden = comando.get("orden", "")
+    if orden in ("/vigilar", "/quitar"):
+        cuenta = comando.get("cuenta", "").strip().lower().lstrip("@")
+        avisar(aplicar_orden(state, orden, cuenta))
+        save_state(state)
+    deadline = time.monotonic() + min(LOOP_SECONDS, 180)
     while True:
         run_cycle(state)
-        save_state(state)
         if time.monotonic() + 45 >= deadline:
             break
         time.sleep(45)
+
+
+if __name__ == "__main__":
+    main()
+
