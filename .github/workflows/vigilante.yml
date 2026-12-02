@@ -1,42 +1,35 @@
 name: Vigilante X 24/7
-
 on:
   schedule:
     - cron: '*/6 * * * *'
   workflow_dispatch:
     inputs:
       test_mode:
-        description: 'Ejecutar ensayo real (correo eGarante + descarga de vídeo + Telegram)'
-        required: false
-        default: false
+        description: Ensayo con correo propio y un GIF ficticio
         type: boolean
-
+        default: false
+      orden_cifrada:
+        description: Orden cifrada del panel (opcional)
+        type: string
+        required: false
 permissions:
   contents: write
-
 concurrency:
   group: vigilante-x-unico
   cancel-in-progress: false
-
 jobs:
   vigilar:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
-      - name: Descargar repositorio
-        uses: actions/checkout@v4
-
-      - name: Preparar Python y dependencias
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
         with:
-          python-version: '3.11'
-
-      - name: Instalar herramientas multimedia
-        run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-          pip install --quiet requests beautifulsoup4 yt-dlp
-
-      - name: Ejecutar vigilancia
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --quiet requests beautifulsoup4 cryptography
+      - name: Ejecutar
         env:
           TARGET_ACCOUNTS: ${{ secrets.TARGET_ACCOUNTS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -44,16 +37,24 @@ jobs:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          VIGILANTE_STATE_KEY: ${{ secrets.VIGILANTE_STATE_KEY }}
           LOOP_SECONDS: ${{ secrets.LOOP_SECONDS }}
           TEST_MODE: ${{ inputs.test_mode }}
+          PANEL_ORDEN: ${{ inputs.orden_cifrada }}
         run: python -u vigilante.py
-
-      - name: Guardar registro diario e identificadores
+      - name: Guardar el estado cifrado
+        if: ${{ !cancelled() }}
+        env:
+          RAMA: ${{ github.event.repository.default_branch }}
         run: |
-          if [ -f estado.json ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git pull --rebase origin main || true
-            git add estado.json
-            git diff --cached --quiet || (git commit -m "Latido diario y registro" && git push)
-          fi
+          set -eu
+          [ -f estado.json ] || exit 0
+          git add -- estado.json
+          git diff --cached --quiet && exit 0
+          python -c "import json; d=json.load(open('estado.json')); assert set(d)=={'version','cifrado'} and d['version']==2"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Actualizar registro cifrado"
+          git pull --rebase origin "$RAMA"
+          git push origin "HEAD:$RAMA"
+
