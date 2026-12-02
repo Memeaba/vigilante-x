@@ -43,6 +43,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
           LOOP_SECONDS: ${{ secrets.LOOP_SECONDS }}
           TEST_MODE: ${{ inputs.test_mode }}
         run: python -u vigilante.py
