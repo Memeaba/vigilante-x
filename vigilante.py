@@ -3,14 +3,11 @@ import json
 import os
 import re
 import shutil
-import smtplib
-import ssl
 import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
 from pathlib import Path
 from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
@@ -31,7 +28,7 @@ TEST_MODE = os.getenv("TEST_MODE", "false").strip().lower() == "true"
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 GMAIL_USER = os.getenv("GMAIL_USER", "").strip()
-GMAIL_PASS = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
 CERT_DEST = os.getenv("CERT_RECIPIENT", "websigned@egarante.com").strip()
 
 HEADERS = {
@@ -116,15 +113,12 @@ def send_telegram_file(file_path, caption):
 
 
 def send_egarante_email(handle, sid, tweet_url, fecha_madrid, text, resolved_urls, is_test=False):
-    if not GMAIL_USER or not GMAIL_PASS or not CERT_DEST:
-        return False, "Faltan GMAIL_USER o GMAIL_APP_PASSWORD en Secrets"
-    msg = EmailMessage()
-    msg["From"] = GMAIL_USER
-    msg["To"] = CERT_DEST
+    if not BREVO_API_KEY or not GMAIL_USER or not CERT_DEST:
+        return False, "Falta BREVO_API_KEY o GMAIL_USER en Secrets"
+
     prefix = "[ENSAYO] " if is_test else ""
-    msg["Subject"] = f"{prefix}Solicitud urgente de certificación de publicación [{sid}]"
     links_block = "\n".join(f"- {u}" for u in resolved_urls) or "- Sin enlaces externos"
-    msg.set_content(
+    body_text = (
         f"Fecha de detección (Madrid): {fecha_madrid}\n"
         f"Cuenta observada: @{handle}\n"
         f"Identificador de publicación: {sid}\n"
@@ -132,14 +126,29 @@ def send_egarante_email(handle, sid, tweet_url, fecha_madrid, text, resolved_url
         f"Enlaces de destino resueltos:\n{links_block}\n\n"
         f"Texto publicado:\n{text}\n"
     )
+
+    payload = {
+        "sender": {"name": "Centinela Vigilante", "email": GMAIL_USER},
+        "to": [{"email": CERT_DEST}],
+        "subject": f"{prefix}Solicitud urgente de certificación de publicación [{sid}]",
+        "textContent": body_text,
+    }
     try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=25) as server:
-            server.starttls(context=ssl.create_default_context())
-            server.login(GMAIL_USER, GMAIL_PASS)
-            server.send_message(msg)
-        return True, "OK"
+        res = requests.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={
+                "accept": "application/json",
+                "api-key": BREVO_API_KEY,
+                "content-type": "application/json",
+            },
+            json=payload,
+            timeout=25,
+        )
+        if res.status_code in (200, 201, 202):
+            return True, "OK (Brevo API)"
+        return False, f"Brevo HTTP {res.status_code}: {res.text[:180]}"
     except Exception as exc:
-        print(f"[SMTP-ERR] {exc}", flush=True)
+        print(f"[BREVO-ERR] {exc}", flush=True)
         return False, str(exc)
 
 
@@ -150,10 +159,14 @@ def resolve_url(raw_url):
             headers=HEADERS,
             allow_redirects=True,
             timeout=15,
-            stream=True,
         )
         final_u = res.url or raw_url
-        res.close()
+        if "t.co/" in final_u and res.text:
+            m = re.search(r'URL=([^"\'>\s]+)', res.text, re.IGNORECASE)
+            if not m:
+                m = re.search(r'location\.replace\(["\']([^"\']+)["\']\)', res.text)
+            if m:
+                final_u = m.group(1)
         return final_u
     except Exception:
         return raw_url
@@ -475,7 +488,7 @@ def process_new_post(post, is_test=False):
     cert_line = (
         "ENVIADA AL INSTANTE"
         if cert_ok
-        else f"Error SMTP ({cert_detail})"
+        else f"Error correo ({cert_detail})"
     )
     alert_msg = (
         f"{header_title}\n"
