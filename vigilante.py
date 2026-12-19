@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
+import fuentes
 from bs4 import BeautifulSoup
 from cryptography.fernet import Fernet
 
@@ -53,125 +54,15 @@ NITTER_MIRRORS = [
 
 
 def expand_url(url):
-    try:
-        host = (urlsplit(url).hostname or "").lower()
-    except ValueError:
-        return url
-    if host not in ("t.co", "bit.ly", "tinyurl.com", "ow.ly"):
-        return url
-    try:
-        res = requests.get(url, headers=HEADERS, timeout=10, allow_redirects=True)
-        final = res.url or url
-        if (urlsplit(final).hostname or "").lower() == "t.co" and res.text:
-            m = re.search(r'(?:URL=|location\.replace\(["\'])(https?://[^"\'>\s]+)', res.text, re.I)
-            if m:
-                return m.group(1)
-        return final
-    except requests.RequestException:
-        return url
-
-
-def _extract_best_mp4(tweet):
-    media_list = (tweet.get("extended_entities") or {}).get("media") or (tweet.get("entities") or {}).get("media") or []
-    best_url = None
-    best_bitrate = -1
-    has_video = False
-    for item in media_list:
-        mtype = (item.get("type") or "").lower()
-        if mtype in ("video", "animated_gif"):
-            has_video = True
-            variants = (item.get("video_info") or {}).get("variants") or []
-            for v in variants:
-                if (v.get("content_type") or "").lower() == "video/mp4" and v.get("url"):
-                    br = int(v.get("bitrate") or 0)
-                    if br >= best_bitrate:
-                        best_bitrate = br
-                        best_url = v["url"]
-    return has_video, best_url
+    # No seguir enlaces acortados ni enviar peticiones a servidores de terceros.
+    return url
 
 
 def fetch_syndication(handle, diag=None):
-    url = f"https://syndication.twitter.com/srv/timeline-profile/screen-name/{handle}"
-    syn_headers = {
-        **HEADERS,
-        "Referer": "https://platform.twitter.com/",
-        "Origin": "https://platform.twitter.com",
-    }
-    try:
-        res = requests.get(url, headers=syn_headers, timeout=18)
-    except Exception as exc:
-        if diag is not None:
-            diag.append(f"Syndication({handle}): error red ({exc.__class__.__name__})")
-        return [], None
-    if res.status_code != 200:
-        if diag is not None:
-            diag.append(f"Syndication({handle}): HTTP {res.status_code}")
-        return [], None
-    soup = BeautifulSoup(res.text, "html.parser")
-    script = soup.find("script", id="__NEXT_DATA__")
-    if not script or not script.string:
-        if diag is not None:
-            diag.append(f"Syndication({handle}): respuesta sin datos")
-        return [], None
-    try:
-        data = json.loads(script.string)
-    except ValueError:
-        return [], None
-    entries = (
-        data.get("props", {})
-        .get("pageProps", {})
-        .get("timeline", {})
-        .get("entries", [])
-    )
-    posts = []
-    detected_uid = None
-    for entry in entries:
-        tweet = (entry.get("content") or {}).get("tweet") or {}
-        sid = str(tweet.get("id_str") or "").strip()
-        if not sid.isdigit():
-            continue
-        user_obj = tweet.get("user") or {}
-        author = (user_obj.get("screen_name") or "").lower()
-        if author != handle:
-            continue
-        uid_str = str(user_obj.get("id_str") or "").strip()
-        if uid_str.isdigit():
-            detected_uid = uid_str
-        text = tweet.get("full_text") or tweet.get("text") or ""
-        created_raw = tweet.get("created_at") or ""
-        try:
-            dt_utc = datetime.strptime(
-                created_raw, "%a %b %d %H:%M:%S %z %Y"
-            ).astimezone(timezone.utc)
-        except Exception:
-            ts_ms = (int(sid) >> 22) + 1288834974657
-            dt_utc = datetime.fromtimestamp(ts_ms / 1000, timezone.utc)
-
-        urls = []
-        for u in (tweet.get("entities") or {}).get("urls", []):
-            exp = u.get("unwound_url") or u.get("expanded_url") or u.get("url")
-            if exp:
-                exp = expand_url(exp)
-                if exp not in urls:
-                    urls.append(exp)
-
-        has_video, mp4_url = _extract_best_mp4(tweet)
-        posts.append(
-            {
-                "status_id": sid,
-                "handle": handle,
-                "user_id": detected_uid,
-                "url": f"https://x.com/{handle}/status/{sid}",
-                "dt_utc": dt_utc,
-                "texto": text,
-                "urls": urls,
-                "has_video": has_video,
-                "media_mp4": mp4_url,
-            }
-        )
+    posts, attempts = fuentes.timeline(handle)
     if diag is not None:
-        diag.append(f"Syndication({handle}): {len(posts)} publicaciones")
-    return posts, detected_uid
+        diag.extend(attempts)
+    return posts, next((p["user_id"] for p in posts if p["user_id"]), None)
 
 
 def resolve_handle_by_uid(uid):
@@ -207,20 +98,7 @@ def resolve_handle_by_uid(uid):
                             return sn
     except Exception:
         pass
-    try:
-        res = requests.get(
-            f"https://r.jina.ai/https://x.com/i/user/{uid}",
-            headers={"User-Agent": HEADERS["User-Agent"], "Accept": "text/plain"},
-            timeout=15,
-        )
-        if res.status_code == 200 and res.text:
-            m = re.search(r"https?://(?:x|twitter)\.com/([a-zA-Z0-9_]{1,15})/status/\d+", res.text)
-            if m:
-                sn = m.group(1).lower()
-                if sn not in ("i", "home", "explore", "search", "settings"):
-                    return sn
-    except Exception:
-        pass
+    # Un enlace encontrado en texto libre no acredita la continuidad del autor.
     return None
 
 
@@ -297,7 +175,7 @@ def fetch_jina_fallback(handle, diag=None):
     seen_ids = []
     for match in pattern.finditer(res.text):
         sid = match.group(1)
-        if sid not in seen_ids:
+        if fuentes.NUMBER.fullmatch(sid) and sid not in seen_ids:
             seen_ids.append(sid)
 
     posts = []
@@ -337,6 +215,11 @@ def fetch_jina_fallback(handle, diag=None):
 def fetch_account_posts(handle, state=None, diag=None):
     posts, uid = fetch_syndication(handle, diag)
     if state is not None and uid:
+        previous = {k for k, v in state.get("user_ids", {}).items() if v == handle}
+        if (previous and uid not in previous) or any(p["user_id"] and p["user_id"] != uid for p in posts):
+            if diag is not None:
+                diag.append("Identificador de autor cambiado. Revisar manualmente")
+            return []
         uid_map = state.setdefault("user_ids", {})
         uid_map[uid] = handle
     if posts:
@@ -380,9 +263,9 @@ def download_video_and_hash(post, tmp_dir):
 
     # 1. Descarga directa del MP4 nativo extraído de syndication
     mp4_url = post.get("media_mp4")
-    if mp4_url:
+    if mp4_url and urlsplit(mp4_url).netloc == "video.twimg.com" and mp4_url.startswith("https://"):
         try:
-            with requests.get(mp4_url, headers=HEADERS, stream=True, timeout=30) as r:
+            with requests.get(mp4_url, headers=HEADERS, stream=True, timeout=30, allow_redirects=False) as r:
                 if r.status_code == 200:
                     total = 0
                     h = hashlib.sha256()
@@ -403,21 +286,15 @@ def download_video_and_hash(post, tmp_dir):
             if out_file.exists():
                 out_file.unlink()
 
-    # 2. Respaldo con yt-dlp sobre el enlace del tuit o enlaces externos multimedia
-    candidates = []
-    if post.get("has_video") or any(
-        d in post.get("url", "") for d in ("x.com", "twitter.com")
-    ):
-        candidates.append(post["url"])
-    for ext_url in post.get("urls", []):
-        if ext_url not in candidates:
-            candidates.append(ext_url)
+    # Evitar descargas arbitrarias, ficheros parciales y consultas a publicaciones sin vídeo.
+    candidates = [post["url"]] if post.get("has_video") and re.fullmatch(
+        r"https://x\.com/[a-z0-9_]{1,15}/status/[1-9][0-9]{0,19}", post["url"]) else []
 
     for target in candidates[:3]:
         out_tpl = str(Path(tmp_dir) / f"yt_{sid}_%(id)s.%(ext)s")
         cmd = [
             "yt-dlp",
-            "--no-playlist",
+            "--ignore-config", "--no-playlist", "--no-part",
             "--quiet",
             "--no-warnings",
             "--max-filesize",
@@ -429,11 +306,11 @@ def download_video_and_hash(post, tmp_dir):
             target,
         ]
         try:
-            subprocess.run(cmd, timeout=45, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(cmd, timeout=45, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             continue
         for produced in Path(tmp_dir).glob(f"yt_{sid}_*"):
-            if produced.is_file() and 0 < produced.stat().st_size <= MAX_TG_BYTES:
+            if produced.suffix == ".mp4" and produced.is_file() and 0 < produced.stat().st_size <= MAX_TG_BYTES:
                 return produced, compute_sha256(produced)
             if produced.exists():
                 produced.unlink()
@@ -546,7 +423,7 @@ def canales(urls):
 
 
 def cuentas_activas(state):
-    return sorted((set(CUENTAS) | set(state.get("altas", []))) - set(state.get("bajas", [])))
+    return sorted(h for h in (set(CUENTAS) | set(state.get("altas", []))) - set(state.get("bajas", [])) if fuentes.HANDLE.fullmatch(h))
 
 
 def aplicar_orden(state, orden, cuenta):
@@ -573,7 +450,7 @@ def probar():
         "sendDocument",
         {
             "chat_id": TG_CHAT,
-            "caption": f"Ensayo completo (vídeo/yt-dlp + user_id activos). Lectura pública: {len(muestra)} resultados. Correo: {resultado}.",
+            "caption": f"Ensayo de lectura y correo. Lectura pública: {len(muestra)} resultados. Correo: {resultado}.",
         },
         {"document": ("ensayo.gif", gif, "image/gif")},
     )
@@ -599,6 +476,9 @@ def ordenes(state):
                 avisar(
                     f"Último ciclo UTC: {state.get('ultimo_ciclo', 'sin registrar')}\n"
                     f"Cuentas: {cuentas}\n"
+                    + "".join(f"@{h}: {i['fuente']} · {i['total']} · fallos {i['fallos']}\n"
+                              for h, i in state.get("cobertura", {}).items())
+                    + 
                     f"IDs permanentes: {uid_txt}\n"
                     f"Publicaciones vistas: {len(vistos)}. Últimas: {', '.join(vistos[-5:]) or 'ninguna'}"
                 )
@@ -615,18 +495,38 @@ def run_cycle(state):
     inicializadas = set(state.get("cuentas_inicializadas", CUENTAS if state.get("inicializado") else []))
     activos = cuentas_activas(state)
     leidas = 0
+    cobertura = state.setdefault("cobertura", {})
     for handle in activos:
-        posts = fetch_account_posts(handle, state=state)
+        diag = []
+        prev = cobertura.get(handle, {})
+        try:
+            posts = fetch_account_posts(handle, state=state, diag=diag)
+        except (ValueError, KeyError, TypeError, OSError, AttributeError, OverflowError) as exc:
+            diag.append(type(exc).__name__)
+            posts = []
+        actual_handle = (posts[0].get("handle") if posts else None) or handle
+        source = (posts[0].get("fuente") or ("RSS" if any(d.startswith("RSS(https") for d in diag) else "Jina")) if posts else "Sin lectura"
+        info_cuenta = dict(fuente=source, total=len(posts), intentos=diag, ciclo=now.isoformat(),
+                           ultima_lectura=now.isoformat() if posts else prev.get("ultima_lectura"),
+                           ultima_publicacion=max((p["dt_utc"].isoformat() for p in posts), default=prev.get("ultima_publicacion")),
+                           fallos=0 if posts else prev.get("fallos", 0) + 1)
+        cobertura[actual_handle] = info_cuenta
         if not posts:
             continue
         leidas += 1
-        actual_handle = posts[0].get("handle") or handle
+        # Ventana de solapamiento para fuentes que incorporan historial de repente.
+        cutoff = now - timedelta(minutes=30)
+        if actual_handle in inicializadas or handle in inicializadas:
+            try:
+                last = datetime.fromisoformat(prev.get("ultima_lectura") or state["ultimo_ciclo"])
+                cutoff = max(now - timedelta(days=2), min(cutoff, last - timedelta(minutes=15)))
+            except (TypeError, KeyError, ValueError):
+                pass
         for post in sorted(posts, key=lambda x: int(x["status_id"])):
             sid = post["status_id"]
             if sid in known:
                 continue
-            edad = now - post["dt_utc"]
-            if actual_handle in inicializadas or handle in inicializadas or timedelta(0) <= edad <= timedelta(minutes=30):
+            if cutoff <= post["dt_utc"] <= now and not historial.get(sid, {}).get("avisada"):
                 url = f"https://x.com/{actual_handle}/status/{sid}"
                 existente = historial.get(sid, {})
                 receipt = existente.get("correo")
@@ -634,6 +534,8 @@ def run_cycle(state):
                     historial[sid] = {"url": url, "detectado_utc": now.isoformat(), "correo": "incierto: envío iniciado"}
                     save_state(state)
                     receipt = send_egarante_email(url, sid)
+                    historial[sid]["correo"] = receipt
+                    save_state(state)
 
                 video_sha256 = None
                 with tempfile.TemporaryDirectory() as tmp_dir:
@@ -643,7 +545,7 @@ def run_cycle(state):
                         try:
                             enviar_video_telegram(
                                 vid_path,
-                                f"Copia forense @{actual_handle} [{sid}]\nSHA-256 (StopNCII.org):\n{video_sha256}",
+                                f"Copia forense @{actual_handle} [{sid}]\nSHA-256 del archivo:\n{video_sha256}",
                             )
                         except Exception:
                             pass
@@ -653,6 +555,7 @@ def run_cycle(state):
                     "url": url,
                     "detectado_utc": now.isoformat(),
                     "correo": receipt,
+                    "fuente": source,
                 }
                 if video_sha256:
                     ref_entry["sha256"] = video_sha256
@@ -667,19 +570,21 @@ def run_cycle(state):
                     "Certificación: " + receipt,
                 ]
                 if video_sha256:
-                    lineas_aviso.append(f"SHA-256 vídeo (StopNCII.org): {video_sha256}")
+                    lineas_aviso.append(f"SHA-256 vídeo: {video_sha256}")
                 lineas_aviso.extend(info)
                 lineas_aviso.extend([
                     "Formulario de X: https://help.x.com/en/forms/safety-and-sensitive-content/private-information",
                     "Borrador para revisar: Solicito que revisen el contenido señalado en esta URL y que lo retiren si vulnera mi intimidad.",
                 ])
                 avisar("\n".join(lineas_aviso))
+                ref_entry["avisada"] = True
             known.add(sid)
             if sid in historial:
                 state["vistos"] = sorted(known, key=int)[-2500:]
                 save_state(state)
         inicializadas.add(actual_handle)
     activos_final = cuentas_activas(state)
+    state["cobertura"] = {h: cobertura[h] for h in activos_final if h in cobertura}
     state["activas"] = activos_final
     state["cuentas_inicializadas"] = sorted(inicializadas & set(activos_final))
     state["vistos"] = sorted(known, key=int)[-2500:]
@@ -688,6 +593,10 @@ def run_cycle(state):
     state["latido_diario"] = now.astimezone(MADRID_TZ).date().isoformat()
     state["inicializado"] = bool(inicializadas)
     state["fallos_consecutivos"] = 0 if leidas or not activos_final else state.get("fallos_consecutivos", 0) + 1
+    save_state(state)
+    parciales = [h for h, v in state["cobertura"].items() if v["fallos"] == 3]
+    if leidas and parciales:
+        avisar("Tres ciclos sin lectura verificable: " + ", ".join("@" + h for h in parciales))
     if state["fallos_consecutivos"] == 3:
         avisar("Las fuentes públicas no devolvieron publicaciones en tres ciclos seguidos.")
     save_state(state)
